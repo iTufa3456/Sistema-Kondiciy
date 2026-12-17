@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpRight, BookOpen, Check, FileText, LoaderCircle, Search, Sparkles, Upload, X } from "lucide-react";
 import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
-import { createWorker, type Worker as OcrWorker } from "tesseract.js";
+import type { Worker as OcrWorker } from "tesseract.js";
 
 GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
 
 type Passage = { id: string; page: number; text: string };
 type SearchHit = Passage & { score: number };
+type IndexedPassage = Passage & { normalizedText: string };
+type SearchIndex = { passages: IndexedPassage[]; documentsByTerm: Map<string, Set<number>> };
 type ProcessingState = { label: string; progress: number } | null;
 
 const stopWords = new Set("а без более бы был была были быть в вам вас весь во вот все всего вы где да даже для до его ее если есть еще же за здесь и из или им их к как ко когда кто ли либо мне много мой мы на над наш не него нее нет ни но о об один она они оно от по под при с со так такой там те тем то того тоже той только том ты у уже хотя чего чем что чтобы эта эти это я the and for from with that this what when where how why are was were have has into your book page chapter about which who whom all any some not of in on to is be as by an.".split(/\s+/));
@@ -31,34 +33,52 @@ function splitIntoPassages(text: string, page: number): Passage[] {
   return result;
 }
 
-function rankPassages(query: string, passages: Passage[]): SearchHit[] {
-  const queryTerms = [...new Set(tokens(query))];
-  if (!queryTerms.length || !passages.length) return [];
-
-  const documentFrequencies = new Map<string, number>();
-  const passageTerms = passages.map((passage) => new Set(tokens(passage.text)));
-  for (const term of queryTerms) {
-    const prefix = term.length >= 5 ? term.slice(0, 5) : term;
-    documentFrequencies.set(term, passageTerms.filter((set) => [...set].some((word) => word === term || (word.length >= 5 && word.slice(0, 5) === prefix))).length);
-  }
-
-  return passages.map((passage, index) => {
-    const words = passageTerms[index];
-    let score = 0;
-    let matched = 0;
-    for (const term of queryTerms) {
-      const prefix = term.length >= 5 ? term.slice(0, 5) : term;
-      const match = [...words].some((word) => word === term || (word.length >= 5 && word.slice(0, 5) === prefix));
-      if (match) {
-        matched += 1;
-        const frequency = documentFrequencies.get(term) ?? 0;
-        score += Math.log(1 + passages.length / (1 + frequency));
+function buildSearchIndex(passages: Passage[]): SearchIndex {
+  const documentsByTerm = new Map<string, Set<number>>();
+  const indexedPassages = passages.map((passage, index) => {
+    const words = new Set(tokens(passage.text));
+    for (const word of words) {
+      const keys = [`=${word}`];
+      if (word.length >= 5) keys.push(`~${word.slice(0, 5)}`);
+      for (const key of keys) {
+        const documents = documentsByTerm.get(key) ?? new Set<number>();
+        documents.add(index);
+        documentsByTerm.set(key, documents);
       }
     }
-    const normalizedText = passage.text.toLocaleLowerCase("ru-RU").replace(/ё/g, "е");
-    if (normalizedText.includes(query.toLocaleLowerCase("ru-RU").replace(/ё/g, "е").trim())) score += 2;
-    return { ...passage, score: matched ? score * (0.65 + 0.35 * (matched / queryTerms.length)) : 0 };
-  }).filter((hit) => hit.score > 0).sort((a, b) => b.score - a.score).slice(0, 10);
+    return {
+      ...passage,
+      normalizedText: passage.text.toLocaleLowerCase("ru-RU").replace(/ё/g, "е"),
+    };
+  });
+  return { passages: indexedPassages, documentsByTerm };
+}
+
+function rankPassages(query: string, index: SearchIndex): SearchHit[] {
+  const queryTerms = [...new Set(tokens(query))];
+  const { passages, documentsByTerm } = index;
+  if (!queryTerms.length || !passages.length) return [];
+
+  const scores = new Map<number, { score: number; matched: number }>();
+  for (const term of queryTerms) {
+    const key = term.length >= 5 ? `~${term.slice(0, 5)}` : `=${term}`;
+    const documents = documentsByTerm.get(key);
+    if (!documents?.size) continue;
+    const termScore = Math.log(1 + passages.length / (1 + documents.size));
+    for (const documentIndex of documents) {
+      const current = scores.get(documentIndex) ?? { score: 0, matched: 0 };
+      current.score += termScore;
+      current.matched += 1;
+      scores.set(documentIndex, current);
+    }
+  }
+
+  const normalizedQuery = query.toLocaleLowerCase("ru-RU").replace(/ё/g, "е").trim();
+  return [...scores].map(([documentIndex, result]) => {
+    const passage = passages[documentIndex];
+    const score = result.score * (0.65 + 0.35 * (result.matched / queryTerms.length));
+    return { ...passage, score: score + (passage.normalizedText.includes(normalizedQuery) ? 2 : 0) };
+  }).sort((a, b) => b.score - a.score).slice(0, 10);
 }
 
 async function extractPageText(page: Awaited<ReturnType<Awaited<ReturnType<typeof getDocument>['promise']>['getPage']>>) {
@@ -107,6 +127,7 @@ export default function App() {
         if (text.replace(/\s/g, "").length < 25) {
           if (!ocrWorker) {
             setProcessing({ label: "Загружаю распознавание русского текста", progress: Math.round(((pageNumber - 1) / pdf.numPages) * 100) });
+            const { createWorker } = await import("tesseract.js");
             ocrWorker = await createWorker("rus+eng", 1, {
               logger: (event) => {
                 if (event.status === "recognizing text") {
@@ -144,12 +165,13 @@ export default function App() {
   }
 
   useEffect(() => {
-    void fetch("/scan.pdf").then(async (response) => {
+    void fetch(`${import.meta.env.BASE_URL}scan.pdf`).then(async (response) => {
       if (response.ok) await processPdf(new File([await response.blob()], "scan.pdf", { type: "application/pdf" }));
     }).catch(() => undefined);
   }, []);
 
-  const hits = submittedQuestion ? rankPassages(submittedQuestion, passages) : [];
+  const searchIndex = useMemo(() => buildSearchIndex(passages), [passages]);
+  const hits = useMemo(() => submittedQuestion ? rankPassages(submittedQuestion, searchIndex) : [], [submittedQuestion, searchIndex]);
 
   function ask(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
